@@ -8,3 +8,7 @@
 > Commits you push to the connected branch sync back to Lovable and show up in
 > the editor, so keep the branch in a working state.
 <!-- LOVABLE:END -->
+
+## Integration boundaries
+
+- Keep provider API calls in `*.server.ts`, app mutations behind authenticated server functions, and external callbacks behind separately authenticated public server routes so provider credentials and private bank data never enter browser code.
