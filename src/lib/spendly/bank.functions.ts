@@ -4,8 +4,9 @@ import { z } from "zod";
 
 import type { BankAccountRow, BankTxnRow } from "./bank-shared";
 
-const connectSchema = z.object({ bankName: z.string().min(2).max(80) });
+const connectSchema = z.object({ mobileNumber: z.string().regex(/^[6-9]\d{9}$/) });
 const idSchema = z.object({ accountId: z.string().uuid() });
+const consentSchema = z.object({ consentId: z.string().uuid() });
 const disconnectSchema = z.object({
   accountId: z.string().uuid(),
   keepTransactions: z.boolean().default(true),
@@ -66,7 +67,11 @@ export const listBankData = createServerFn({ method: "GET" })
   .handler(async ({ context }) => {
     const { supabase, userId } = context;
     const [{ data: accounts, error: accErr }, { data: txns, error: txErr }] = await Promise.all([
-      supabase.from("bank_accounts").select(ACCOUNT_COLUMNS).eq("user_id", userId).order("created_at"),
+      supabase
+        .from("bank_accounts")
+        .select(ACCOUNT_COLUMNS)
+        .eq("user_id", userId)
+        .order("created_at"),
       supabase
         .from("bank_transactions")
         .select("id, account_id, amount, direction, description, posted_at, category, source")
@@ -76,22 +81,20 @@ export const listBankData = createServerFn({ method: "GET" })
     ]);
     if (accErr) throw accErr;
     if (txErr) throw txErr;
-    const { hasLiveProvider } = await import("./bank.server");
+    const { readSetuCredentials } = await import("./bank.server");
     return {
-      live: hasLiveProvider(),
+      live: readSetuCredentials() !== null,
       accounts: ((accounts ?? []) as AccountRecord[]).map(toAccount),
-      transactions: ((txns ?? []) as Array<Record<string, unknown>>).map(
-        (t): BankTxnRow => ({
-          id: String(t["id"]),
-          accountId: String(t["account_id"]),
-          amount: Number(t["amount"]),
-          direction: t["direction"] === "credit" ? "credit" : "debit",
-          description: String(t["description"]),
-          postedAt: String(t["posted_at"]),
-          category: String(t["category"]),
-          source: String(t["source"]),
-        }),
-      ),
+      transactions: ((txns ?? []) as Array<Record<string, unknown>>).map((t): BankTxnRow => ({
+        id: String(t["id"]),
+        accountId: String(t["account_id"]),
+        amount: Number(t["amount"]),
+        direction: t["direction"] === "credit" ? "credit" : "debit",
+        description: String(t["description"]),
+        postedAt: String(t["posted_at"]),
+        category: String(t["category"]),
+        source: String(t["source"]),
+      })),
     };
   });
 
@@ -99,33 +102,187 @@ export const connectBankAccount = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator((data: unknown) => connectSchema.parse(data))
   .handler(async ({ data, context }) => {
-    const { supabase, userId } = context;
-    const { getProvider } = await import("./bank.server");
-    const provider = getProvider();
-    const linked = await provider.linkAccounts({ bankName: data.bankName, userRef: userId });
-    if (linked.length === 0) throw new Error("No accounts were shared by your bank.");
-
-    const inserted: BankAccountRow[] = [];
-    for (const acc of linked) {
-      const { data: row, error } = await supabase
-        .from("bank_accounts")
-        .insert({
-          user_id: userId,
-          provider: provider.id,
-          provider_account_ref: acc.providerAccountRef,
-          bank_name: acc.bankName,
-          masked_number: acc.maskedNumber,
-          account_type: acc.accountType,
-          balance: acc.balance,
-          currency: acc.currency,
-          status: "active",
-        })
-        .select(ACCOUNT_COLUMNS)
-        .single();
-      if (error) throw error;
-      inserted.push(toAccount(row as AccountRecord));
+    const { userId } = context;
+    const { createSetuApi, extractSetuConsentStart, readSetuCredentials } =
+      await import("./bank.server");
+    const credentials = readSetuCredentials();
+    if (!credentials) {
+      throw new Error(
+        "Setu is not configured yet. Add your Setu client ID, secret, and product ID in Project Settings → Secrets.",
+      );
     }
-    return { accounts: inserted };
+
+    const { getRequest } = await import("@tanstack/react-start/server");
+    const redirectUrl = new URL("/accounts", getRequest().url).toString();
+    const api = createSetuApi(credentials);
+    const response = await api.createConsent({ mobileNumber: data.mobileNumber, redirectUrl });
+    const { consentId: setuConsentId, approvalUrl } = extractSetuConsentStart(response);
+    if (!setuConsentId)
+      throw new Error("Setu did not return a consent reference. Please try again.");
+
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { data: consent, error } = await supabaseAdmin
+      .from("bank_consents")
+      .insert({
+        user_id: userId,
+        provider: "setu",
+        consent_handle: setuConsentId,
+        status: "pending",
+      })
+      .select("id")
+      .single();
+    if (error) {
+      try {
+        await api.revokeConsent(setuConsentId);
+      } catch {
+        // Keep the database error as the user-facing failure.
+      }
+      throw error;
+    }
+    return { consentId: consent.id, approvalUrl };
+  });
+
+export const completeSetuConsent = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((data: unknown) => consentSchema.parse(data))
+  .handler(async ({ data, context }) => {
+    const { supabase, userId } = context;
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { data: savedConsent, error: consentErr } = await supabaseAdmin
+      .from("bank_consents")
+      .select("id, consent_handle")
+      .eq("id", data.consentId)
+      .eq("user_id", userId)
+      .eq("provider", "setu")
+      .maybeSingle();
+    if (consentErr) throw consentErr;
+    if (!savedConsent?.consent_handle) throw new Error("Setu consent request not found.");
+
+    const {
+      createSetuApi,
+      decodeSetuAccountReference,
+      encodeSetuAccountReference,
+      extractSetuSessionId,
+      linkedAccountsFromConsent,
+      readSetuCredentials,
+      setuConsentState,
+      transactionsFromDataSession,
+    } = await import("./bank.server");
+    const credentials = readSetuCredentials();
+    if (!credentials) throw new Error("Setu credentials are not configured.");
+    const api = createSetuApi(credentials);
+    const consent = await api.getConsent(savedConsent.consent_handle);
+    const state = setuConsentState(consent);
+    const savedStatus = state === "approved" ? "active" : state;
+    const { error: updateConsentError } = await supabaseAdmin
+      .from("bank_consents")
+      .update({ status: savedStatus })
+      .eq("id", savedConsent.id)
+      .eq("user_id", userId);
+    if (updateConsentError) throw updateConsentError;
+    if (state !== "approved") {
+      return { status: state, accountsAdded: 0, transactionsAdded: 0 };
+    }
+
+    const linked = linkedAccountsFromConsent(consent);
+    const { data: existingAccounts, error: existingError } = await supabase
+      .from("bank_accounts")
+      .select("id, provider_account_ref")
+      .eq("user_id", userId)
+      .eq("provider", "setu");
+    if (existingError) throw existingError;
+
+    const accountsToSync: Array<{ id: string; linkRefNumber: string }> = [];
+    for (const linkedAccount of linked) {
+      const providerRef = encodeSetuAccountReference({
+        consentId: savedConsent.consent_handle,
+        linkRefNumber: linkedAccount.linkRefNumber,
+      });
+      const existing = (existingAccounts ?? []).find((account) => {
+        const reference = account.provider_account_ref
+          ? decodeSetuAccountReference(account.provider_account_ref)
+          : null;
+        return reference?.linkRefNumber === linkedAccount.linkRefNumber;
+      });
+
+      if (existing) {
+        const { error } = await supabase
+          .from("bank_accounts")
+          .update({
+            provider_account_ref: providerRef,
+            bank_name: linkedAccount.bankName,
+            masked_number: linkedAccount.maskedNumber,
+            account_type: linkedAccount.accountType,
+            status: "active",
+          })
+          .eq("id", existing.id)
+          .eq("user_id", userId);
+        if (error) throw error;
+        accountsToSync.push({ id: existing.id, linkRefNumber: linkedAccount.linkRefNumber });
+      } else {
+        const { data: account, error } = await supabase
+          .from("bank_accounts")
+          .insert({
+            user_id: userId,
+            provider: "setu",
+            provider_account_ref: providerRef,
+            bank_name: linkedAccount.bankName,
+            masked_number: linkedAccount.maskedNumber,
+            account_type: linkedAccount.accountType,
+            balance: 0,
+            currency: "INR",
+            status: "active",
+          })
+          .select("id")
+          .single();
+        if (error) throw error;
+        accountsToSync.push({ id: account.id, linkRefNumber: linkedAccount.linkRefNumber });
+      }
+    }
+
+    let transactionsAdded = 0;
+    try {
+      const sessionResponse = await api.createDataSession(savedConsent.consent_handle);
+      const sessionId = extractSetuSessionId(sessionResponse);
+      if (!sessionId) throw new Error("Setu did not return a data-session reference.");
+      const session = await api.getDataSession(sessionId);
+      const transactions = transactionsFromDataSession(session);
+      for (const account of accountsToSync) {
+        const accountTransactions = transactions.filter(
+          (transaction) =>
+            transaction.linkRefNumber === account.linkRefNumber ||
+            (transaction.linkRefNumber === null && accountsToSync.length === 1),
+        );
+        if (accountTransactions.length > 0) {
+          const { error } = await supabase.from("bank_transactions").upsert(
+            accountTransactions.map((transaction) => ({
+              user_id: userId,
+              account_id: account.id,
+              provider_txn_id: transaction.providerTxnId,
+              amount: transaction.amount,
+              direction: transaction.direction,
+              description: transaction.description,
+              posted_at: transaction.postedAt,
+              category: transaction.category,
+              source: "bank",
+            })),
+            { onConflict: "account_id,provider_txn_id", ignoreDuplicates: true },
+          );
+          if (error) throw error;
+          transactionsAdded += accountTransactions.length;
+        }
+        const { error: syncError } = await supabase
+          .from("bank_accounts")
+          .update({ last_synced_at: new Date().toISOString() })
+          .eq("id", account.id)
+          .eq("user_id", userId);
+        if (syncError) throw syncError;
+      }
+    } catch (syncError) {
+      console.error("Setu initial transaction sync failed", syncError);
+    }
+
+    return { status: "approved" as const, accountsAdded: accountsToSync.length, transactionsAdded };
   });
 
 export const addManualAccount = createServerFn({ method: "POST" })
@@ -162,25 +319,47 @@ export const syncBankAccount = createServerFn({ method: "POST" })
       .maybeSingle();
     if (error) throw error;
     if (!account) throw new Error("Account not found.");
-    const ref = (account as { provider_account_ref: string | null }).provider_account_ref;
-    if (!ref) return { added: 0, manual: true };
+    if (account.provider === "manual") return { added: 0, manual: true };
+    const ref = account.provider_account_ref;
+    if (!ref) throw new Error("Reconnect this account through Setu to enable live syncing.");
+    if (account.provider !== "setu") {
+      throw new Error("This account is not linked to Setu. Reconnect it to enable live syncing.");
+    }
 
-    const { getProvider } = await import("./bank.server");
-    const provider = getProvider();
-    const since = new Date(Date.now() - 90 * 86400000).toISOString().slice(0, 10);
-    const txns = await provider.fetchTransactions({ providerAccountRef: ref, since });
+    const {
+      createSetuApi,
+      decodeSetuAccountReference,
+      extractSetuSessionId,
+      readSetuCredentials,
+      transactionsFromDataSession,
+    } = await import("./bank.server");
+    const credentials = readSetuCredentials();
+    if (!credentials) throw new Error("Setu credentials are not configured.");
+    const reference = decodeSetuAccountReference(ref);
+    if (!reference.consentId)
+      throw new Error("Reconnect this account through Setu to enable live syncing.");
 
-    if (txns.length > 0) {
+    const api = createSetuApi(credentials);
+    const sessionResponse = await api.createDataSession(reference.consentId);
+    const sessionId = extractSetuSessionId(sessionResponse);
+    if (!sessionId)
+      throw new Error("Setu did not return a data-session reference. Please try again.");
+    const session = await api.getDataSession(sessionId);
+    const transactions = transactionsFromDataSession(session).filter(
+      (transaction) => transaction.linkRefNumber === reference.linkRefNumber,
+    );
+
+    if (transactions.length > 0) {
       const { error: upErr } = await supabase.from("bank_transactions").upsert(
-        txns.map((t) => ({
+        transactions.map((transaction) => ({
           user_id: userId,
           account_id: data.accountId,
-          provider_txn_id: t.providerTxnId,
-          amount: t.amount,
-          direction: t.direction,
-          description: t.description,
-          posted_at: t.postedAt,
-          category: t.category,
+          provider_txn_id: transaction.providerTxnId,
+          amount: transaction.amount,
+          direction: transaction.direction,
+          description: transaction.description,
+          posted_at: transaction.postedAt,
+          category: transaction.category,
           source: "bank",
         })),
         { onConflict: "account_id,provider_txn_id", ignoreDuplicates: true },
@@ -188,13 +367,14 @@ export const syncBankAccount = createServerFn({ method: "POST" })
       if (upErr) throw upErr;
     }
 
-    await supabase
+    const { error: updateError } = await supabase
       .from("bank_accounts")
       .update({ last_synced_at: new Date().toISOString() })
       .eq("id", data.accountId)
       .eq("user_id", userId);
+    if (updateError) throw updateError;
 
-    return { added: txns.length, manual: false };
+    return { added: transactions.length, manual: false };
   });
 
 export const importStatementRows = createServerFn({ method: "POST" })
@@ -243,20 +423,60 @@ export const disconnectBankAccount = createServerFn({ method: "POST" })
   .inputValidator((data: unknown) => disconnectSchema.parse(data))
   .handler(async ({ data, context }) => {
     const { supabase, userId } = context;
-    const { data: account } = await supabase
+    const { data: account, error: accountError } = await supabase
       .from("bank_accounts")
-      .select("provider_account_ref")
+      .select("provider, provider_account_ref")
       .eq("id", data.accountId)
       .eq("user_id", userId)
       .maybeSingle();
+    if (accountError) throw accountError;
+    if (!account) throw new Error("Account not found.");
 
-    const ref = (account as { provider_account_ref: string | null } | null)?.provider_account_ref;
-    if (ref) {
-      const { getProvider } = await import("./bank.server");
-      try {
-        await getProvider().revoke({ providerAccountRef: ref });
-      } catch (err) {
-        console.error("Consent revoke failed", err);
+    const ref = account.provider_account_ref;
+    if (account.provider === "setu" && ref) {
+      const { decodeSetuAccountReference, readSetuCredentials, createSetuApi } =
+        await import("./bank.server");
+      const reference = decodeSetuAccountReference(ref);
+      if (reference.consentId) {
+        const credentials = readSetuCredentials();
+        if (!credentials)
+          throw new Error(
+            "Setu credentials are not configured, so the bank consent cannot be revoked yet.",
+          );
+        const api = createSetuApi(credentials);
+        try {
+          await api.revokeConsent(reference.consentId);
+        } catch (err) {
+          console.error("Setu consent revoke failed", err);
+          throw new Error("Setu could not confirm disconnection. Please try again.");
+        }
+
+        const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+        const { error: consentUpdateError } = await supabaseAdmin
+          .from("bank_consents")
+          .update({ status: "revoked" })
+          .eq("user_id", userId)
+          .eq("provider", "setu")
+          .eq("consent_handle", reference.consentId);
+        if (consentUpdateError) throw consentUpdateError;
+
+        const { error: disconnectError } = await supabase
+          .from("bank_accounts")
+          .update({ status: "disconnected", provider_account_ref: null })
+          .eq("user_id", userId)
+          .eq("provider", "setu")
+          .like("provider_account_ref", `%${reference.consentId}%`);
+        if (disconnectError) throw disconnectError;
+
+        if (data.keepTransactions) return { ok: true, removed: false };
+
+        const { error: deleteError } = await supabase
+          .from("bank_accounts")
+          .delete()
+          .eq("id", data.accountId)
+          .eq("user_id", userId);
+        if (deleteError) throw deleteError;
+        return { ok: true, removed: true };
       }
     }
 

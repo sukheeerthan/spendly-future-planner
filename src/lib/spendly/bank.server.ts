@@ -23,6 +23,13 @@ export interface SetuTransaction {
   category: string;
 }
 
+export interface SetuAccountReference {
+  consentId: string | null;
+  linkRefNumber: string;
+}
+
+export type SetuConsentState = "approved" | "pending" | "rejected" | "expired";
+
 type JsonRecord = Record<string, unknown>;
 
 function asRecord(value: unknown): JsonRecord | null {
@@ -130,6 +137,88 @@ export function createSetuApi(credentials: SetuCredentials) {
   };
 }
 
+export function extractSetuConsentStart(value: unknown): {
+  consentId: string | null;
+  approvalUrl: string | null;
+} {
+  const root = asRecord(value);
+  const data = asRecord(root?.["data"]);
+  const nestedConsent = asRecord(data?.["consent"]) ?? asRecord(root?.["consent"]);
+  const records = [root, data, nestedConsent].filter(
+    (record): record is JsonRecord => record !== null,
+  );
+  const consentId =
+    records
+      .map((record) => firstText(record, ["consentId", "consentHandle", "consent_handle"]))
+      .find((item) => item !== null) ??
+    records.map((record) => firstText(record, ["id"])).find((item) => item !== null) ??
+    null;
+  const rawUrl =
+    records
+      .map((record) => firstText(record, ["url", "consentUrl", "consentLink", "link"]))
+      .find((item) => item !== null) ?? null;
+
+  if (!rawUrl) return { consentId, approvalUrl: null };
+  try {
+    const url = new URL(rawUrl);
+    return { consentId, approvalUrl: url.protocol === "https:" ? url.toString() : null };
+  } catch {
+    return { consentId, approvalUrl: null };
+  }
+}
+
+export function setuConsentState(value: unknown): SetuConsentState {
+  const root = asRecord(value);
+  const data = asRecord(root?.["data"]);
+  const detail = asRecord(root?.["detail"]);
+  const status =
+    firstText(root ?? {}, ["consentStatus", "status"]) ??
+    firstText(data ?? {}, ["consentStatus", "status"]) ??
+    firstText(detail ?? {}, ["consentStatus", "status"]) ??
+    "";
+  const normalised = status.toUpperCase();
+  if (["ACTIVE", "APPROVED", "ACCEPTED", "COMPLETED", "SUCCESS"].includes(normalised)) {
+    return "approved";
+  }
+  if (["REJECTED", "DENIED", "FAILED"].includes(normalised)) return "rejected";
+  if (["EXPIRED", "REVOKED"].includes(normalised)) return "expired";
+  return "pending";
+}
+
+export function extractSetuSessionId(value: unknown): string | null {
+  const root = asRecord(value);
+  const data = asRecord(root?.["data"]);
+  const nestedSession = asRecord(data?.["session"]) ?? asRecord(root?.["session"]);
+  const records = [root, data, nestedSession].filter(
+    (record): record is JsonRecord => record !== null,
+  );
+  return (
+    records
+      .map((record) => firstText(record, ["sessionId", "session_id", "id"]))
+      .find((item) => item !== null) ?? null
+  );
+}
+
+export function encodeSetuAccountReference(reference: SetuAccountReference): string {
+  return JSON.stringify(reference);
+}
+
+export function decodeSetuAccountReference(value: string): SetuAccountReference {
+  try {
+    const parsed = asRecord(JSON.parse(value) as unknown);
+    const linkRefNumber = text(parsed?.["linkRefNumber"]);
+    if (linkRefNumber) {
+      return {
+        consentId: text(parsed?.["consentId"]),
+        linkRefNumber,
+      };
+    }
+  } catch {
+    // Older account rows stored only the provider's account reference.
+  }
+  return { consentId: null, linkRefNumber: value };
+}
+
 export function linkedAccountsFromConsent(consent: JsonRecord): SetuLinkedAccount[] {
   const detail = asRecord(consent["detail"]);
   const data = asRecord(consent["data"]);
@@ -149,7 +238,9 @@ export function linkedAccountsFromConsent(consent: JsonRecord): SetuLinkedAccoun
       {
         linkRefNumber,
         bankName: firstText(account, ["fipName", "bankName", "fipId"]) ?? "Bank account",
-        maskedNumber: firstText(account, ["maskedAccNumber", "maskedAccountNumber", "maskedNumber"]) ?? "Linked account",
+        maskedNumber:
+          firstText(account, ["maskedAccNumber", "maskedAccountNumber", "maskedNumber"]) ??
+          "Linked account",
         accountType: firstText(account, ["accType", "accountType"]) ?? "deposit",
       },
     ];
@@ -168,12 +259,17 @@ export function transactionsFromDataSession(session: JsonRecord): SetuTransactio
     const record = asRecord(value);
     if (!record) return;
 
-    const currentAccountRef = firstText(record, ["linkRefNumber", "linkReferenceNumber"]) ?? accountRef;
+    const currentAccountRef =
+      firstText(record, ["linkRefNumber", "linkReferenceNumber"]) ?? accountRef;
     const amountValue = record["amount"] ?? record["txnAmount"] ?? record["transactionAmount"];
     const amountRecord = asRecord(amountValue);
     const amount = Number(amountRecord?.["amount"] ?? amountValue);
-    const rawDirection = firstText(record, ["type", "txnType", "transactionType", "creditDebitIndicator"])
-      ?.toUpperCase();
+    const rawDirection = firstText(record, [
+      "type",
+      "txnType",
+      "transactionType",
+      "creditDebitIndicator",
+    ])?.toUpperCase();
     const direction = rawDirection?.includes("CREDIT")
       ? "credit"
       : rawDirection?.includes("DEBIT")
@@ -197,10 +293,22 @@ export function transactionsFromDataSession(session: JsonRecord): SetuTransactio
       "note",
     ]);
 
-    if (inTransactions && Number.isFinite(amount) && amount > 0 && direction && postedAt && description) {
+    if (
+      inTransactions &&
+      Number.isFinite(amount) &&
+      amount > 0 &&
+      direction &&
+      postedAt &&
+      description
+    ) {
       const providerTxnId =
-        firstText(record, ["txnId", "transactionId", "txnRef", "reference", "transactionReference"]) ??
-        `${postedAt}-${direction}-${amount}-${description.toLowerCase()}`;
+        firstText(record, [
+          "txnId",
+          "transactionId",
+          "txnRef",
+          "reference",
+          "transactionReference",
+        ]) ?? `${postedAt}-${direction}-${amount}-${description.toLowerCase()}`;
       if (!seen.has(providerTxnId)) {
         seen.add(providerTxnId);
         results.push({

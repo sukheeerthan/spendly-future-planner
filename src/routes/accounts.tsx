@@ -9,23 +9,16 @@ import { EmptyState, SectionTitle } from "@/components/spendly/bits";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { useAuth } from "@/hooks/useAuth";
 import {
   categoriseDescription,
-  INDIAN_BANKS,
   normaliseDate,
   parseAmount,
   parseCsv,
 } from "@/lib/spendly/bank-shared";
 import {
   addManualAccount,
+  completeSetuConsent,
   connectBankAccount,
   disconnectBankAccount,
   importStatementRows,
@@ -59,12 +52,17 @@ function AccountsPage() {
   const { user, signOut } = useAuth();
   const qc = useQueryClient();
   const connect = useServerFn(connectBankAccount);
+  const checkConsent = useServerFn(completeSetuConsent);
   const addManual = useServerFn(addManualAccount);
   const sync = useServerFn(syncBankAccount);
   const disconnect = useServerFn(disconnectBankAccount);
   const importRows = useServerFn(importStatementRows);
 
-  const [bank, setBank] = useState<string>(INDIAN_BANKS[0]);
+  const [mobileNumber, setMobileNumber] = useState("");
+  const [pendingConsent, setPendingConsent] = useState<{
+    consentId: string;
+    approvalUrl: string | null;
+  } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [manualName, setManualName] = useState("");
   const [manualNumber, setManualNumber] = useState("");
@@ -104,12 +102,38 @@ function AccountsPage() {
   async function handleConnect() {
     setBusy("connect");
     try {
-      const res = await connect({ data: { bankName: bank } });
-      for (const acc of res.accounts) await sync({ data: { accountId: acc.id } });
-      toast.success(`${bank} linked — transactions synced`);
-      refresh();
+      const res = await connect({ data: { mobileNumber } });
+      setPendingConsent(res);
+      toast.success("Consent request created — continue with Setu to approve it.");
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not link that bank");
+      toast.error(err instanceof Error ? err.message : "Could not start Setu consent");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleCheckConsent() {
+    if (!pendingConsent) return;
+    setBusy("consent");
+    try {
+      const result = await checkConsent({ data: { consentId: pendingConsent.consentId } });
+      if (result.status === "approved") {
+        setPendingConsent(null);
+        setMobileNumber("");
+        toast.success(
+          result.accountsAdded > 0
+            ? `Connected ${result.accountsAdded} account${result.accountsAdded === 1 ? "" : "s"}; synced ${result.transactionsAdded} transactions.`
+            : "Setu approved, but no bank accounts were shared.",
+        );
+        refresh();
+      } else if (result.status === "rejected" || result.status === "expired") {
+        setPendingConsent(null);
+        toast.error(`The Setu consent was ${result.status}. You can start again when ready.`);
+      } else {
+        toast("Setu is still waiting for your approval.");
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not check the Setu consent");
     } finally {
       setBusy(null);
     }
@@ -143,7 +167,9 @@ function AccountsPage() {
     setBusy(id);
     try {
       const res = await sync({ data: { accountId: id } });
-      toast.success(res.manual ? "This account updates from statements" : `Synced ${res.added} transactions`);
+      toast.success(
+        res.manual ? "This account updates from statements" : `Synced ${res.added} transactions`,
+      );
       refresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Sync failed");
@@ -204,8 +230,12 @@ function AccountsPage() {
         toast.error("No transactions found in that file.");
         return;
       }
-      const res = await importRows({ data: { accountId: importTarget, rows: parsed.slice(0, 1000) } });
-      toast.success(`Imported ${res.added} transactions${res.skipped ? `, skipped ${res.skipped} duplicates` : ""}`);
+      const res = await importRows({
+        data: { accountId: importTarget, rows: parsed.slice(0, 1000) },
+      });
+      toast.success(
+        `Imported ${res.added} transactions${res.skipped ? `, skipped ${res.skipped} duplicates` : ""}`,
+      );
       refresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Could not read that file");
@@ -221,32 +251,66 @@ function AccountsPage() {
         <SectionTitle eyebrow="Accounts" title="Your money, synced" />
         <p className="mb-3 text-sm text-muted-foreground">
           {data?.live
-            ? "Connected to your bank through India's secure Account Aggregator network."
-            : "Running in safe demo mode — real bank linking switches on once provider keys are added."}
+            ? "Connect read-only bank data through India's Account Aggregator network."
+            : "Live Setu linking is ready, but provider credentials have not been added yet. Manual accounts and statement imports still work."}
         </p>
-        <div className="glass-card flex flex-wrap items-end gap-3 rounded-3xl p-6">
-          <div className="min-w-52 flex-1 space-y-2">
-            <Label>Choose your bank</Label>
-            <Select value={bank} onValueChange={setBank}>
-              <SelectTrigger className="rounded-2xl">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {INDIAN_BANKS.map((b) => (
-                  <SelectItem key={b} value={b}>
-                    {b}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+        <div className="glass-card space-y-4 rounded-3xl p-6">
+          <div className="max-w-md space-y-2">
+            <Label htmlFor="setu-mobile">Bank-registered mobile number</Label>
+            <Input
+              id="setu-mobile"
+              type="tel"
+              inputMode="numeric"
+              autoComplete="tel-national"
+              maxLength={10}
+              placeholder="10-digit Indian number"
+              value={mobileNumber}
+              onChange={(event) =>
+                setMobileNumber(event.target.value.replace(/\D/g, "").slice(0, 10))
+              }
+              className="rounded-2xl"
+            />
           </div>
-          <Button className="rounded-2xl" onClick={handleConnect} disabled={busy === "connect"}>
+          <Button
+            className="rounded-2xl"
+            onClick={handleConnect}
+            disabled={
+              !data?.live || mobileNumber.length !== 10 || busy === "connect" || busy === "consent"
+            }
+          >
             <Link2 className="mr-1 size-4" aria-hidden="true" />
-            {busy === "connect" ? "Linking…" : "Link account"}
+            {busy === "connect" ? "Starting…" : "Continue to Setu"}
           </Button>
           <p className="w-full text-xs text-muted-foreground">
-            Spendly only ever receives read-only transaction data, and you can disconnect anytime.
+            Setu requests read-only access. Spendly never asks for your bank password or OTP; you
+            can revoke access by disconnecting.
           </p>
+          {pendingConsent && (
+            <div className="space-y-3 rounded-2xl border border-border/70 p-4">
+              {pendingConsent.approvalUrl ? (
+                <a
+                  href={pendingConsent.approvalUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-sm font-medium text-primary underline underline-offset-4"
+                >
+                  Open Setu consent
+                </a>
+              ) : (
+                <p className="text-sm text-muted-foreground">
+                  Complete the approval with Setu, then check its status here.
+                </p>
+              )}
+              <Button
+                variant="outline"
+                className="rounded-2xl"
+                onClick={() => void handleCheckConsent()}
+                disabled={busy === "consent"}
+              >
+                {busy === "consent" ? "Checking…" : "I’ve approved — check connection"}
+              </Button>
+            </div>
+          )}
         </div>
       </section>
 
@@ -271,14 +335,18 @@ function AccountsPage() {
                       <p className="font-medium">{a.bankName}</p>
                       <p className="text-sm text-muted-foreground">{a.maskedNumber}</p>
                     </div>
-                    <span className="rounded-full bg-muted px-3 py-1 text-xs capitalize">{a.status}</span>
+                    <span className="rounded-full bg-muted px-3 py-1 text-xs capitalize">
+                      {a.status}
+                    </span>
                   </div>
                   <p className="font-display text-2xl font-semibold">
                     {a.currency} {a.balance.toLocaleString()}
                   </p>
                   <p className="text-xs text-muted-foreground">
                     {count} transactions
-                    {a.lastSyncedAt ? ` · synced ${new Date(a.lastSyncedAt).toLocaleDateString()}` : ""}
+                    {a.lastSyncedAt
+                      ? ` · synced ${new Date(a.lastSyncedAt).toLocaleDateString()}`
+                      : ""}
                   </p>
                   <div className="flex flex-wrap gap-2">
                     <Button
@@ -332,14 +400,27 @@ function AccountsPage() {
 
       <section>
         <SectionTitle eyebrow="Manual" title="Add an account yourself" />
-        <form onSubmit={handleManual} className="glass-card grid gap-4 rounded-3xl p-6 md:grid-cols-3">
+        <form
+          onSubmit={handleManual}
+          className="glass-card grid gap-4 rounded-3xl p-6 md:grid-cols-3"
+        >
           <div className="space-y-2">
             <Label htmlFor="mname">Bank name</Label>
-            <Input id="mname" required value={manualName} onChange={(e) => setManualName(e.target.value)} />
+            <Input
+              id="mname"
+              required
+              value={manualName}
+              onChange={(e) => setManualName(e.target.value)}
+            />
           </div>
           <div className="space-y-2">
             <Label htmlFor="mnum">Last digits</Label>
-            <Input id="mnum" required value={manualNumber} onChange={(e) => setManualNumber(e.target.value)} />
+            <Input
+              id="mnum"
+              required
+              value={manualNumber}
+              onChange={(e) => setManualNumber(e.target.value)}
+            />
           </div>
           <div className="space-y-2">
             <Label htmlFor="mbal">Current balance</Label>
